@@ -53,8 +53,13 @@ func (tlsOb *tlsObserver) configRefreshCallback(changeType uint64) (err error) {
 		changed = changed || tlsChange
 	}
 
-	if (changeType & cbauth.CFG_CHANGE_CLIENT_CERTS_TLSCONFIG) == cbauth.CFG_CHANGE_CLIENT_CERTS_TLSCONFIG {
-		// cbauth triggers CFG_CHANGE_CLIENT_CERTS_TLSCONFIG when ShouldClientsUseClientCert flag is changed
+	encryptionChanged := (changeType & cbauth.CFG_CHANGE_CLUSTER_ENCRYPTION) == cbauth.CFG_CHANGE_CLUSTER_ENCRYPTION
+	// cbauth triggers CFG_CHANGE_CLIENT_CERTS_TLSCONFIG when ShouldClientsUseClientCert flag or client certificate is changed
+	clientCertCfgChanged := (changeType & cbauth.CFG_CHANGE_CLIENT_CERTS_TLSCONFIG) == cbauth.CFG_CHANGE_CLIENT_CERTS_TLSCONFIG
+
+	// Client cert usage depends on both N2N encryption and ShouldClientsUseClientCert,
+	// so re-evaluate it when either of them changes
+	if encryptionChanged || clientCertCfgChanged {
 		clientCertUsageChanged := false
 		clientCertUsageChanged, err = tlsOb.updateClientCertUsage(tlsConfig)
 		if err != nil {
@@ -65,7 +70,9 @@ func (tlsOb *tlsObserver) configRefreshCallback(changeType uint64) (err error) {
 			logging.Infof("%s Should client cert authentication be used: %v, updated by ns_server", logPrefix, tlsConfig.UseClientCert)
 		}
 		changed = changed || clientCertUsageChanged
+	}
 
+	if clientCertCfgChanged {
 		clientCertChanged := false
 		clientCertChanged, err = tlsOb.reloadClientCertificate(tlsConfig)
 		if err != nil {
@@ -151,9 +158,12 @@ func (tlsOb *tlsObserver) clusterEncryptionChanges(newConfig *TlsConfig) (bool, 
 
 // Updates whether we should use client certificate for authentication and returns if it was changed
 func (tlsOb *tlsObserver) updateClientCertUsage(newConfig *TlsConfig) (bool, error) {
+	// Read newConfig, not tlsOb.tlsConfig: it already has the encryption settings
+	// updated in this same callback (e.g. the first callback after startup)
+
 	// Don't use client cert when N2N encryption is disabled
-	if !tlsOb.tlsConfig.EncryptData {
-		if tlsOb.tlsConfig.UseClientCert {
+	if !newConfig.EncryptData {
+		if newConfig.UseClientCert {
 			newConfig.UseClientCert = false
 			return true, nil
 		}
@@ -166,9 +176,9 @@ func (tlsOb *tlsObserver) updateClientCertUsage(newConfig *TlsConfig) (bool, err
 	}
 	// Use client cert when N2N encryption is all/strict
 	// and cbauth ShouldClientsUseClientCert flag is true (i.e. client auth type is hybrid/mandatory)
-	shouldUseClientCert := tlsOb.tlsConfig.EncryptData && cbauthTLScfg.ShouldClientsUseClientCert
+	shouldUseClientCert := newConfig.EncryptData && cbauthTLScfg.ShouldClientsUseClientCert
 
-	if tlsOb.tlsConfig.UseClientCert == shouldUseClientCert {
+	if newConfig.UseClientCert == shouldUseClientCert {
 		return false, nil
 	}
 
