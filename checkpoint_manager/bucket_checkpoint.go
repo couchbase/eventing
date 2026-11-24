@@ -37,15 +37,17 @@ func NewBucketCheckpointManager(clusterSettings *common.ClusterSettings, bucketN
 	return bCheckpoint
 }
 
-func (bCheckpoint *bucketCheckpoint) GetCheckpointManager(appID uint32, appInstanceID string, interruptCallback InterruptFunction, appLocation application.AppLocation, keyspace application.Keyspace) Checkpoint {
+func (bCheckpoint *bucketCheckpoint) GetCheckpointManager(appID uint32, appInstanceID string, interruptCallback InterruptFunction,
+	appLocation application.AppLocation, keyspace application.Keyspace, executionTimeout uint64) Checkpoint {
 	cc := CheckpointConfig{
-		AppInstance:   appInstanceID,
-		AppLocation:   appLocation,
-		Keyspace:      keyspace,
-		AppID:         appID,
-		LocalAddress:  bCheckpoint.clusterSettings.LocalAddress,
-		KvPort:        bCheckpoint.clusterSettings.KvPort,
-		OwnerNodeUUID: bCheckpoint.clusterSettings.UUID,
+		AppInstance:      appInstanceID,
+		AppLocation:      appLocation,
+		Keyspace:         keyspace,
+		AppID:            appID,
+		LocalAddress:     bCheckpoint.clusterSettings.LocalAddress,
+		KvPort:           bCheckpoint.clusterSettings.KvPort,
+		OwnerNodeUUID:    bCheckpoint.clusterSettings.UUID,
+		ExecutionTimeout: executionTimeout,
 	}
 
 	checkpointManager := NewCheckpointManagerForKeyspace(cc, interruptCallback, bCheckpoint.bucket.Load(), bCheckpoint.observer, bCheckpoint.broadcaster)
