@@ -41,7 +41,8 @@ type CheckpointConfig struct {
 	LocalAddress string
 	KvPort       string
 
-	OwnerNodeUUID string
+	OwnerNodeUUID    string
+	ExecutionTimeout uint64
 }
 
 func (c CheckpointConfig) String() string {
@@ -86,7 +87,8 @@ const (
 type InterruptFunction func(msg OwnMsg, vb uint16, vbBlob *VbBlob)
 
 type BucketCheckpoint interface {
-	GetCheckpointManager(appId uint32, appInstanceID string, interruptCallback InterruptFunction, appLocation application.AppLocation, keyspace application.Keyspace) Checkpoint
+	GetCheckpointManager(appId uint32, appInstanceID string, interruptCallback InterruptFunction,
+		appLocation application.AppLocation, keyspace application.Keyspace, executionTimeout uint64) Checkpoint
 	TlsSettingChange(gocbCluster *gocb.Cluster)
 	CloseBucketManager()
 }

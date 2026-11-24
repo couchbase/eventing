@@ -293,7 +293,9 @@ func (pool *managerPool) GetDcpManagerPool(dcpManagerType DcpManagerType, identi
 	return m
 }
 
-func (pool *managerPool) GetCheckpointManager(appId uint32, appInstanceID string, interruptCallback checkpointManager.InterruptFunction, appLocation application.AppLocation, keyspace application.Keyspace) checkpointManager.Checkpoint {
+func (pool *managerPool) GetCheckpointManager(appId uint32, appInstanceID string, interruptCallback checkpointManager.InterruptFunction,
+	appLocation application.AppLocation, keyspace application.Keyspace, executionTimeout uint64) checkpointManager.Checkpoint {
+
 	pool.Lock()
 	manager, ok := pool.checkpointManagers[keyspace.BucketName]
 	if !ok {
@@ -303,7 +305,7 @@ func (pool *managerPool) GetCheckpointManager(appId uint32, appInstanceID string
 	pool.Unlock()
 
 	manager.TlsSettingChange(pool.gocbCluster.Load())
-	return manager.GetCheckpointManager(appId, appInstanceID, interruptCallback, appLocation, keyspace)
+	return manager.GetCheckpointManager(appId, appInstanceID, interruptCallback, appLocation, keyspace, executionTimeout)
 }
 
 func (pool *managerPool) CloseConditional() {
