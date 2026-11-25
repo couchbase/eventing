@@ -143,20 +143,23 @@ func (al *allocator) GetRuntimeStats() *common.MarshalledData[map[string]interfa
 	return s
 }
 
+const (
+	passDcpMessage int8 = iota
+	filterDueToSameOrigin
+	filterDueToLostOwnership
+	waitDueToFull
+)
+
 // FilterEvent check whether eventing requested this document or not
-func (al *allocator) FilterEvent(msg *dcpMessage.DcpEvent) (*checkpointManager.ParsedInternalDetails, int, bool, bool) {
+func (al *allocator) FilterEvent(msg *dcpMessage.DcpEvent) (*checkpointManager.ParsedInternalDetails, int, int8) {
 	switch msg.Opcode {
 	case dcpMessage.DCP_MUTATION, dcpMessage.DCP_DELETION, dcpMessage.DCP_EXPIRATION, dcpMessage.DCP_ADV_SEQNUM, dcpMessage.DCP_SYSTEM_EVENT:
-		parsedDetails, filter := al.config.Filter.CheckAndGetEventsInternalDetails(msg)
-		if filter {
-			return parsedDetails, 0, true, false
-		}
-
 		worker, workerID := al.getWorkerDetail(msg.Vbno)
 		if workerID == -1 {
-			return parsedDetails, 0, true, false
+			return nil, 0, filterDueToLostOwnership
 		}
 
+		parsedDetails, filter := al.config.Filter.CheckAndGetEventsInternalDetails(msg)
 		yieldGoRoutine := false
 		defer func() {
 			if yieldGoRoutine {
@@ -165,16 +168,15 @@ func (al *allocator) FilterEvent(msg *dcpMessage.DcpEvent) (*checkpointManager.P
 		}()
 
 		vb := msg.Vbno
-
 		worker.Lock()
 		defer worker.Unlock()
 		status, ok := worker.runningMap[vb]
 		if !ok {
-			return parsedDetails, workerID, true, false
+			return parsedDetails, workerID, filterDueToLostOwnership
 		}
 
 		if !status.isRunning() {
-			return parsedDetails, workerID, true, false
+			return parsedDetails, workerID, filterDueToLostOwnership
 		}
 
 		totalMsg, totalBytes := worker.unackedDetails.UnackedMessageCount()
@@ -184,13 +186,13 @@ func (al *allocator) FilterEvent(msg *dcpMessage.DcpEvent) (*checkpointManager.P
 			yieldGoRoutine = true
 			if status.IsStreaming {
 				// Streaming mode can't just leave
-				return parsedDetails, workerID, false, true
+				return parsedDetails, workerID, waitDueToFull
 			}
 
 			al.dcpManager.commonDcpManager.CloseRequest(0, vb)
 			al.config.StatsHandler.IncrementCountProcessingStats("already_sent_streamend", 1)
 			status.Status = forcedClosed
-			return parsedDetails, workerID, true, false
+			return parsedDetails, workerID, filterDueToLostOwnership
 		}
 
 		if !al.isStreamMode.Load() && totalBytes > pauseMark*float64(al.maxUnackedBytes.Load()) ||
@@ -202,13 +204,16 @@ func (al *allocator) FilterEvent(msg *dcpMessage.DcpEvent) (*checkpointManager.P
 			}
 		}
 		status.LastSentSeq = msg.Seqno
-		return parsedDetails, workerID, false, false
+		if filter {
+			return parsedDetails, workerID, filterDueToSameOrigin
+		}
+		return parsedDetails, workerID, passDcpMessage
 
 	default:
 		// Other messages just allow
 	}
 
-	return nil, 0, false, false
+	return nil, 0, passDcpMessage
 }
 
 func (al *allocator) GetHighSeqNum() map[uint16]uint64 {

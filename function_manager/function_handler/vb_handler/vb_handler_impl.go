@@ -91,16 +91,13 @@ func (handler *vbHandler) eventReceiver(ctx context.Context) {
 	for {
 		select {
 		case msg := <-handler.eventChannel:
-			parsedDetails, workerID, filterMsg, wait := handler.allocator.FilterEvent(msg)
-			for wait {
-				parsedDetails, workerID, filterMsg, wait = handler.allocator.FilterEvent(msg)
-				if filterMsg || !wait {
-					break
-				}
+			parsedDetails, workerID, whatToDoForMessage := handler.allocator.FilterEvent(msg)
+			for whatToDoForMessage == waitDueToFull {
 				time.Sleep(10 * time.Millisecond)
+				parsedDetails, workerID, whatToDoForMessage = handler.allocator.FilterEvent(msg)
 			}
 
-			if filterMsg {
+			if whatToDoForMessage != passDcpMessage {
 				switch msg.Opcode {
 				case dcpMessage.DCP_MUTATION:
 					handler.config.StatsHandler.IncrementCountProcessingStats("dcp_mutation_suppressed_counter", 1)
@@ -109,8 +106,12 @@ func (handler *vbHandler) eventReceiver(ctx context.Context) {
 				case dcpMessage.DCP_EXPIRATION:
 					handler.config.StatsHandler.IncrementCountProcessingStats("dcp_expiration_suppressed_counter", 1)
 				}
-				handler.commonDcpManager.DoneDcpEvent(msg)
-				continue
+
+				if whatToDoForMessage == filterDueToLostOwnership {
+					handler.commonDcpManager.DoneDcpEvent(msg)
+					continue
+				}
+				msg.Opcode = dcpMessage.DCP_ADV_SEQNUM
 			}
 
 			switch msg.Opcode {
