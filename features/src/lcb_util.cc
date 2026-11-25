@@ -195,7 +195,8 @@ void SubDocumentLookupCallback(lcb_INSTANCE *instance, int cbtype,
       // 0x00: raw, 0x01 json, 0x05: jsonXattr, 0x04: rawXattr
       // Default it to binary doc
       result->datatype = BINARY_DOC;
-      auto json = nlohmann::json::parse(cValue);
+      std::string_view sv(cValue, nValue);
+      auto json = nlohmann::json::parse(sv, nullptr, false);
       auto values = json.get<std::vector<std::string>>();
       for (const auto &type : values) {
         if (type == "json") {
