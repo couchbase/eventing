@@ -320,7 +320,7 @@ func (m *serviceMgr) configHandler(w http.ResponseWriter, r *http.Request) {
 		allowed := m.superSup.LifeCycleOperationAllowed()
 		if !allowed {
 			runtimeInfo.ErrCode = response.ErrMixedMode
-			runtimeInfo.Description = "config cannot be changed in mixed mode"
+			runtimeInfo.Description = "config cannot be changed in mixed mode or until the cluster is rebalanced after upgrade"
 			return
 		}
 	}
@@ -456,7 +456,7 @@ func (m *serviceMgr) functionNameSettings(w http.ResponseWriter, r *http.Request
 		allowed := m.superSup.LifeCycleOperationAllowed()
 		if !allowed {
 			runtimeInfo.ErrCode = response.ErrMixedMode
-			runtimeInfo.Description = "lifecycle operation not possible in mixed mode"
+			runtimeInfo.Description = "lifecycle operation not possible in mixed mode or until the cluster is rebalanced after upgrade"
 			return
 		}
 	}
@@ -532,7 +532,7 @@ func (m *serviceMgr) functionAppcode(w http.ResponseWriter, r *http.Request,
 		allowed := m.superSup.LifeCycleOperationAllowed()
 		if !allowed {
 			runtimeInfo.ErrCode = response.ErrMixedMode
-			runtimeInfo.Description = "lifecycle operation not possible in mixed mode"
+			runtimeInfo.Description = "lifecycle operation not possible in mixed mode or until the cluster is rebalanced after upgrade"
 			return
 		}
 	}
@@ -627,7 +627,7 @@ func (m *serviceMgr) functionConfig(w http.ResponseWriter, r *http.Request,
 		allowed := m.superSup.LifeCycleOperationAllowed()
 		if !allowed {
 			runtimeInfo.ErrCode = response.ErrMixedMode
-			runtimeInfo.Description = "lifecycle operation not possible in mixed mode"
+			runtimeInfo.Description = "lifecycle operation not possible in mixed mode or until the cluster is rebalanced after upgrade"
 			return
 		}
 	}
@@ -695,7 +695,7 @@ func (m *serviceMgr) functionPause(w http.ResponseWriter, r *http.Request,
 	allowed := m.superSup.LifeCycleOperationAllowed()
 	if !allowed {
 		runtimeInfo.ErrCode = response.ErrMixedMode
-		runtimeInfo.Description = "lifecycle operation not possible in mixed mode"
+		runtimeInfo.Description = "lifecycle operation not possible in mixed mode or until the cluster is rebalanced after upgrade"
 		return
 	}
 
@@ -750,7 +750,7 @@ func (m *serviceMgr) functionResume(w http.ResponseWriter, r *http.Request,
 	allowed := m.superSup.LifeCycleOperationAllowed()
 	if !allowed {
 		runtimeInfo.ErrCode = response.ErrMixedMode
-		runtimeInfo.Description = "lifecycle operation not possible in mixed mode"
+		runtimeInfo.Description = "lifecycle operation not possible in mixed mode or until the cluster is rebalanced after upgrade"
 		return
 	}
 
@@ -805,7 +805,7 @@ func (m *serviceMgr) functionDeploy(w http.ResponseWriter, r *http.Request,
 	allowed := m.superSup.LifeCycleOperationAllowed()
 	if !allowed {
 		runtimeInfo.ErrCode = response.ErrMixedMode
-		runtimeInfo.Description = "lifecycle operation not possible in mixed mode"
+		runtimeInfo.Description = "lifecycle operation not possible in mixed mode or until the cluster is rebalanced after upgrade"
 		return
 	}
 
@@ -859,7 +859,7 @@ func (m *serviceMgr) functionUndeploy(w http.ResponseWriter, r *http.Request,
 	allowed := m.superSup.LifeCycleOperationAllowed()
 	if !allowed {
 		runtimeInfo.ErrCode = response.ErrMixedMode
-		runtimeInfo.Description = "lifecycle operation not possible in mixed mode"
+		runtimeInfo.Description = "lifecycle operation not possible in mixed mode or until the cluster is rebalanced after upgrade"
 		return
 	}
 
@@ -909,7 +909,7 @@ func (m *serviceMgr) functionName(w http.ResponseWriter, r *http.Request,
 		allowed := m.superSup.LifeCycleOperationAllowed()
 		if !allowed {
 			runtimeInfo.ErrCode = response.ErrMixedMode
-			runtimeInfo.Description = "lifecycle operation not possible in mixed mode"
+			runtimeInfo.Description = "lifecycle operation not possible in mixed mode or until the cluster is rebalanced after upgrade"
 			return
 		}
 	}
@@ -1121,7 +1121,7 @@ func (m *serviceMgr) functions(w http.ResponseWriter, r *http.Request) {
 		allowed := m.superSup.LifeCycleOperationAllowed()
 		if !allowed {
 			runtimeInfo.ErrCode = response.ErrMixedMode
-			runtimeInfo.Description = "lifecycle operation not possible in mixed mode"
+			runtimeInfo.Description = "lifecycle operation not possible in mixed mode or until the cluster is rebalanced after upgrade"
 			return
 		}
 	}
@@ -1209,7 +1209,7 @@ func (m *serviceMgr) importHandler(w http.ResponseWriter, r *http.Request) {
 	allowed := m.superSup.LifeCycleOperationAllowed()
 	if !allowed {
 		runtimeInfo.ErrCode = response.ErrMixedMode
-		runtimeInfo.Description = "Import not allowed in mixed mode"
+		runtimeInfo.Description = "Import not allowed in mixed mode or until the cluster is rebalanced after upgrade"
 		return
 	}
 
@@ -1247,7 +1247,7 @@ func (m *serviceMgr) backupHandler(w http.ResponseWriter, r *http.Request) {
 		allowed := m.superSup.LifeCycleOperationAllowed()
 		if !allowed {
 			runtimeInfo.ErrCode = response.ErrMixedMode
-			runtimeInfo.Description = "Restore not allowed in mixed mode"
+			runtimeInfo.Description = "Restore not allowed in mixed mode or until the cluster is rebalanced after upgrade"
 			return
 		}
 	}

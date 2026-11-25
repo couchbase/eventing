@@ -127,7 +127,9 @@ func (vbi *vbBlobInternal) close() (*VbBlob, error) {
 		logging.Warnf("%s Unable to read checkpoint before releasing ownership, releasing without cas. err: %v", logPrefix, err)
 
 	case current.NodeUUID != vbi.checkpointConfig.OwnerNodeUUID:
-		logging.Infof("%s vb already owned by node uuid: %q. Closing without releasing ownership", logPrefix, current.NodeUUID)
+		if current.NodeUUID != "" {
+			logging.Infof("%s vb %d already owned by node uuid: %q. Closing without releasing ownership", logPrefix, vbi.vb, current.NodeUUID)
+		}
 		return vbi.unsetVbBlob(), nil
 
 	default:

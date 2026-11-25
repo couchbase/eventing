@@ -30,14 +30,17 @@ type vbMapDistributor struct {
 	nodes      []string
 	vbs        map[uint16]map[string][]uint16
 
-	lastChangedToken rebalanceVersion
+	lastChangedToken       rebalanceVersion
+	oldDistributionApplied bool
 
 	uuid        string
 	broadcaster common.Broadcaster
 	observer    notifier.Observer
+
+	helper distributionHelper
 }
 
-func NewVbMapDistributor(uuid string, broadcaster common.Broadcaster, observer notifier.Observer) *vbMapDistributor {
+func NewVbMapDistributor(uuid string, broadcaster common.Broadcaster, observer notifier.Observer, helper distributionHelper) *vbMapDistributor {
 	vbMap := &vbMapDistributor{
 		nodes:            make([]string, 0, 1),
 		vbs:              make(map[uint16]map[string][]uint16),
@@ -46,6 +49,7 @@ func NewVbMapDistributor(uuid string, broadcaster common.Broadcaster, observer n
 		broadcaster:      broadcaster,
 		lastChangedToken: oldRebalanceID,
 		observer:         observer,
+		helper:           helper,
 	}
 
 	vbMap.nodes = append(vbMap.nodes, uuid)
@@ -80,19 +84,19 @@ func (vm *vbMapDistributor) getOwnershipDetails() string {
 	return string(data)
 }
 
-func (vm *vbMapDistributor) initialise(changeID string) {
+func (vm *vbMapDistributor) initialise(changeID string, oldDistribution bool) {
 	nodes := make([]struct {
 		nodeID  string
 		address string
 	}, 0)
 
 	for {
-		rebalancePath := getRebalancePath(VbucketTopologyID, nil)
-		vbucketBytes, _, err := metakv.Get(rebalancePath)
-		if err == nil && len(vbucketBytes) > 0 {
-			// That means some new version node already started rebalance and we can get the nodes from vb distribution
-			// vb distribution will come from addDistribution
-			return
+		if !oldDistribution {
+			rebalancePath := getRebalancePath(VbucketTopologyID, nil)
+			vbucketBytes, _, err := metakv.Get(rebalancePath)
+			if err == nil && len(vbucketBytes) > 0 {
+				return
+			}
 		}
 
 		nodes = nodes[:0]
@@ -162,6 +166,7 @@ func (vm *vbMapDistributor) initialise(changeID string) {
 
 	vm.addVbVersion1Locked(changeID, nodes)
 	vm.changeID = changeID
+	vm.oldDistributionApplied = true
 }
 
 func (vm *vbMapDistributor) addDistribution(rebalanceVersion rebalanceVersion, changeID string, topologyBytes []byte) (string, []string) {
@@ -170,16 +175,24 @@ func (vm *vbMapDistributor) addDistribution(rebalanceVersion rebalanceVersion, c
 	vm.Lock()
 	defer vm.Unlock()
 
+	oldDistribution := vm.helper.UseOldDistribution()
 	switch rebalanceVersion {
 	case VbucketTopologyID:
+		if oldDistribution {
+			logging.Warnf("%s cluster compat version below 8.0. Skipping new style distribution", logPrefix)
+			return vm.changeID, vm.nodes
+		}
 		vm.changeID = vm.addVbVersion2Locked(topologyBytes)
 
 	case oldRebalanceID:
 		// eventing already moved to new version. Old version of topology still on metakv. Skip it.
 		if vm.lastChangedToken == VbucketTopologyID {
-			return vm.changeID, vm.nodes
+			if !oldDistribution {
+				return vm.changeID, vm.nodes
+			}
+			logging.Infof("%s cluster compat version below 8.0. Following old style distribution for changeId: %s", logPrefix, changeID)
 		}
-		vm.initialise(changeID)
+		vm.initialise(changeID, oldDistribution)
 	}
 	vm.lastChangedToken = rebalanceVersion
 	logging.Infof("%s Done parsing distribution for changeId: %s version: %s leaderNode: %s", logPrefix, vm.changeID, rebalanceVersion, vm.leaderUUID)
@@ -237,6 +250,13 @@ func (vm *vbMapDistributor) getVbMap(numVb uint16) (string, []uint16) {
 	}
 
 	return vm.changeID, nil
+}
+
+func (vm *vbMapDistributor) isOldDistribution() bool {
+	vm.RLock()
+	defer vm.RUnlock()
+
+	return vm.oldDistributionApplied
 }
 
 func (vm *vbMapDistributor) leaderNode() string {
@@ -301,6 +321,7 @@ func (vm *vbMapDistributor) addVbVersion2Locked(topologyBytes []byte) string {
 	changeId, leaderUUID, payload := getTopologyMessageConvert(topologyBytes)
 	vm.changeID = changeId
 	vm.leaderUUID = leaderUUID
+	vm.oldDistributionApplied = false
 	if len(payload) == 0 {
 		vm.emptyEventingNodes()
 		return changeId

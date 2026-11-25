@@ -20,6 +20,10 @@ func (x *distributionHelperTest) GetNamespaceDistribution(namespace *application
 	return x.numnodes
 }
 
+func (x *distributionHelperTest) UseOldDistribution() bool {
+	return false
+}
+
 func (_ *distributionHelperTest) Score(*application.KeyspaceInfo) int {
 	return 1
 }

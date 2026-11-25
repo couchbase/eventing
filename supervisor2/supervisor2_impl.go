@@ -409,6 +409,7 @@ func (s *supervisor) observeStateChanges(ctx context.Context) {
 		logging.Infof("%s All nodes on a cluster is on same compat version %s. this node will accept life cycle ops", logPrefix, clusterCompat)
 		s.lifeCycleAllowed.Store(true)
 		s.observer.DeregisterEvent(sub, compatVersion)
+		s.markUnbalancedIfOldDistribution()
 	}
 
 	cluster := checkpointManager.GetGocbClusterObject(s.clusterSetting, s.observer, s.globalStatsCounter)
@@ -433,6 +434,7 @@ func (s *supervisor) observeStateChanges(ctx context.Context) {
 					logging.Infof("%s All nodes on a cluster is on same compat version %s. this node will accept life cycle ops", logPrefix, clusterCompat)
 					s.lifeCycleAllowed.Store(true)
 					s.observer.DeregisterEvent(sub, compatVersion)
+					s.markUnbalancedIfOldDistribution()
 				}
 			}
 
@@ -542,6 +544,7 @@ func (s *supervisor) TopologyChangeCallback(kve metakv.KVEntry) error {
 			tenant.manager.NotifyOwnershipChange(changeID)
 		}
 		s.topologyChangeID.Store(changeID)
+		s.markBalancedIfNewDistribution()
 
 	case distributor.FunctionScopeTopologyID:
 		tenents := s.tenents.Load().(map[string]*functionInfo)
@@ -1506,7 +1509,7 @@ func (s *supervisor) GetOwnershipDetails() string {
 }
 
 func (s *supervisor) LifeCycleOperationAllowed() bool {
-	return s.lifeCycleAllowed.Load() && s.stateRecovered.Load()
+	return s.lifeCycleAllowed.Load() && s.stateRecovered.Load() && !s.distributor.IsOldDistribution()
 }
 
 func (s *supervisor) GetLeaderNode() string {
@@ -1693,6 +1696,24 @@ func (s *supervisor) MemRequiredPerThread(application.KeyspaceInfo) float64 {
 	return quota
 }
 
+func (s *supervisor) markUnbalancedIfOldDistribution() {
+	logPrefix := "supervisor::markUnbalancedIfOldDistribution"
+
+	if s.UseOldDistribution() || !s.distributor.IsOldDistribution() {
+		return
+	}
+
+	logging.Infof("%s Cluster compat version is 8.0 but vbs are still distributed the pre 8.0 way. Marking cluster as not balanced", logPrefix)
+	s.service.MarkBalanceFlag(false)
+}
+
+func (s *supervisor) UseOldDistribution() bool {
+	clusterCompat, _ := s.observer.GetCurrentState(notifier.InterestedEvent{
+		Event: notifier.EventClusterCompatibilityChanges,
+	})
+	return clusterCompat.(*notifier.Version).Major < 8
+}
+
 func (s *supervisor) GetNamespaceDistribution(keyinfo *application.KeyspaceInfo) int {
 	_, config := s.serverConfig.GetServerConfig(*keyinfo)
 	return config.NumNodeRunning
@@ -1700,4 +1721,15 @@ func (s *supervisor) GetNamespaceDistribution(keyinfo *application.KeyspaceInfo)
 
 func (s *supervisor) Score(*application.KeyspaceInfo) int {
 	return 1
+}
+
+func (s *supervisor) markBalancedIfNewDistribution() {
+	logPrefix := "supervisor::markBalancedIfNewDistribution"
+
+	if s.distributor.IsOldDistribution() {
+		return
+	}
+
+	logging.Infof("%s New style vb distribution applied. Marking cluster as balanced", logPrefix)
+	s.service.MarkBalanceFlag(true)
 }
