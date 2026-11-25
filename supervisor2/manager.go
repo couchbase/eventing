@@ -42,6 +42,7 @@ type Service interface {
 	PrepareTopologyChange(change service.TopologyChange) error
 	StartTopologyChange(change service.TopologyChange) error
 	AddBalancedInfo(knownNodes []string)
+	MarkBalanceFlag(bool)
 }
 
 type rebalanceContext struct {
@@ -209,11 +210,18 @@ func (sm *serviceManager) AddBalancedInfo(knownNodes []string) {
 	})
 }
 
-// setStateIsBalanced sets the m.state.isBalanced flag to the value passed in.
-func (sm *serviceManager) setStateIsBalanced(isBal bool) {
-	sm.Lock()
-	sm.isBalanced = isBal
-	sm.Unlock()
+// MarkBalanceFlag sets the m.state.isBalanced flag to the value passed in.
+func (sm *serviceManager) MarkBalanceFlag(isBal bool) {
+	sm.RLock()
+	currBalance := sm.isBalanced
+	sm.RUnlock()
+
+	if currBalance == isBal {
+		return
+	}
+	sm.updateState(func(s *state) {
+		s.isBalanced = isBal
+	})
 }
 
 func (sm *serviceManager) InitServiceManagerWithSup(sup Supervisor) {
@@ -368,9 +376,9 @@ func (sm *serviceManager) StartTopologyChange(change service.TopologyChange) err
 		keepNodes = append(keepNodes, string(node.NodeInfo.NodeID))
 	}
 
-	err := sm.distributor.ReDistribute(change.ID, keepNodes)
+	err := sm.distributor.ReDistribute(change.ID, keepNodes, change.Type == service.TopologyChangeTypeFailover)
 	if err != nil {
-		sm.setStateIsBalanced(false)
+		sm.MarkBalanceFlag(false)
 		return err
 	}
 

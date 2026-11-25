@@ -195,6 +195,24 @@ func (m *serviceMgr) getAggDeployedAppsHandler(w http.ResponseWriter, r *http.Re
 	runtimeInfo.OnlyDescription = true
 }
 
+const (
+	pre80VbsRemainingToShuffle = "VbsRemainingToShuffle"
+	pre80CloseStreamVbsLen     = "CloseStreamVbsLen"
+	pre80StreamReqVbsLen       = "StreamReqVbsLen"
+	pre80VbsOwnedPerPlan       = "VbsOwnedPerPlan"
+
+	pre80PendingKey = "pre 8.0 eventing node"
+)
+
+func isPre80RebalanceProgress(resMap map[string]float64) bool {
+	for _, field := range []string{pre80VbsRemainingToShuffle, pre80CloseStreamVbsLen, pre80StreamReqVbsLen, pre80VbsOwnedPerPlan} {
+		if _, ok := resMap[field]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *serviceMgr) getAggRebalanceProgress(w http.ResponseWriter, r *http.Request) {
 	res := response.NewResponseWriter(w, r, response.EventGetRebalanceProgress)
 	runtimeInfo := &response.RuntimeInfo{}
@@ -223,6 +241,14 @@ func (m *serviceMgr) getAggRebalanceProgress(w http.ResponseWriter, r *http.Requ
 	for _, resp := range resBytes {
 		resMap := make(map[string]float64)
 		json.Unmarshal(resp, &resMap)
+
+		if isPre80RebalanceProgress(resMap) {
+			if resMap[pre80VbsRemainingToShuffle] > 0 || resMap[pre80CloseStreamVbsLen] > 0 || resMap[pre80StreamReqVbsLen] > 0 {
+				progressMap[pre80PendingKey]++
+			}
+			continue
+		}
+
 		for appLocation := range resMap {
 			// Maybe add progress instead of just count
 			progressMap[appLocation]++
