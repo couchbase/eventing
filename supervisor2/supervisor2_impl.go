@@ -475,11 +475,11 @@ func (s *supervisor) createGocbClusterObject(cluster *gocb.Cluster) {
 		oldCluster.Close(nil)
 	}
 
-	tenents := s.tenents.Load().(map[string]*functionInfo)
 	s.gocbClusterPtr.Store(cluster)
 
 	s.gocbClusterChangeLock.Lock()
 	defer s.gocbClusterChangeLock.Unlock()
+	tenents := s.tenents.Load().(map[string]*functionInfo)
 	for _, tInfo := range tenents {
 		tInfo.manager.NotifyTlsChanges(cluster)
 	}
