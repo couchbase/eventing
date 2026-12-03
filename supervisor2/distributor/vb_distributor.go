@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -219,10 +220,9 @@ func (vm *vbMapDistributor) reDistribute(changeID string, newUUID []string) []by
 	}
 
 	alreadyPresentNodes, ejectedNodes, addedNodes := getNodes(vm.nodes, newUUID)
-	if len(ejectedNodes) == 0 && len(addedNodes) == 0 {
-		return vm.getStorageBytesLocked(alreadyPresentNodes, newUUID)
+	if len(ejectedNodes) != 0 || len(addedNodes) != 0 {
+		vm.nodes = newUUID
 	}
-	vm.nodes = newUUID
 	for numVbs, nodeDistribution := range vm.vbs {
 		if len(nodeDistribution) == 0 {
 			// Means no node has any ownership
@@ -234,7 +234,10 @@ func (vm *vbMapDistributor) reDistribute(changeID string, newUUID []string) []by
 			vm.vbs[numVbs][vm.uuid] = numVbList
 			nodeDistribution = vm.vbs[numVbs]
 		}
-		distributeVbs(numVbs, len(newUUID), nodeDistribution, ejectedNodes, addedNodes)
+		missingVbs, duplicateVbs := distributeVbs(numVbs, newUUID, nodeDistribution, ejectedNodes, addedNodes)
+		if missingVbs > 0 || duplicateVbs > 0 {
+			logging.Warnf("%s Repaired distribution for vb: %d: assigned %d unowned vbs, dropped %d duplicate or invalid vbs", logPrefix, numVbs, missingVbs, duplicateVbs)
+		}
 		logging.Infof("%s Vbs node distribution for vb: %d -> %s", logPrefix, numVbs, utils.CondenseMap(nodeDistribution))
 	}
 
@@ -372,6 +375,8 @@ func (vm *vbMapDistributor) syncvbMap() {
 	}
 	responseList, _, _ := vm.broadcaster.Request(false, true, requestVbOwnershipMap, req)
 
+	vm.Lock()
+	defer vm.Unlock()
 	// To avoid duplicates if possible
 
 	for _, ownershipBytes := range responseList {
@@ -477,84 +482,115 @@ func (vm *vbMapDistributor) getStorageBytesLocked(addedNodes, newUUID []string) 
 	return getTopologyMapByte(vbucketDistributionByte, vm.changeID, leaderUUID, storageBytes, true)
 }
 
-func distributeVbs(numVbs uint16, numNodes int, vbsMap map[string][]uint16, ejectedNodes []string, addedNodes []string) {
-	ejectedNodeIndex, addedNodeIndex := 0, 0
-	for ejectedNodeIndex < len(ejectedNodes) && addedNodeIndex < len(addedNodes) {
-		addedNodeUUID, ejectedNodeUUID := addedNodes[addedNodeIndex], ejectedNodes[ejectedNodeIndex]
-		vbsMap[addedNodeUUID] = vbsMap[ejectedNodeUUID]
-		delete(vbsMap, ejectedNodeUUID)
-		ejectedNodeIndex++
-		addedNodeIndex++
+func distributeVbs(numVbs uint16, newNodes []string, vbsMap map[string][]uint16, ejectedNodes []string, addedNodes []string) (missingVbs, duplicateVbs int) {
+	if len(newNodes) == 0 {
+		return 0, 0
 	}
 
-	if ejectedNodeIndex < len(ejectedNodes) {
-		availableVbs := make([]uint16, 0)
-		for ; ejectedNodeIndex < len(ejectedNodes); ejectedNodeIndex++ {
-			nodeUUID := ejectedNodes[ejectedNodeIndex]
-			availableVbs = append(availableVbs, vbsMap[nodeUUID]...)
+	ownedBefore := make(map[string]struct{}, len(vbsMap))
+	for nodeUUID := range vbsMap {
+		ownedBefore[nodeUUID] = struct{}{}
+	}
+
+	swaps := len(ejectedNodes)
+	if len(addedNodes) < swaps {
+		swaps = len(addedNodes)
+	}
+	for i := 0; i < swaps; i++ {
+		vbsMap[addedNodes[i]] = append(slices.Clip(vbsMap[addedNodes[i]]), vbsMap[ejectedNodes[i]]...)
+		delete(vbsMap, ejectedNodes[i])
+	}
+
+	keepNodes := make(map[string]struct{}, len(newNodes))
+	nodes := make([]string, 0, len(newNodes))
+	for _, nodeUUID := range newNodes {
+		keepNodes[nodeUUID] = struct{}{}
+		nodes = append(nodes, nodeUUID)
+		if _, ok := vbsMap[nodeUUID]; !ok {
+			vbsMap[nodeUUID] = []uint16{}
+		}
+	}
+
+	pool := make([]uint16, 0)
+	for nodeUUID, vbs := range vbsMap {
+		if _, ok := keepNodes[nodeUUID]; !ok {
+			pool = append(pool, vbs...)
 			delete(vbsMap, nodeUUID)
 		}
+	}
 
-		newNode := make([]string, 0, len(vbsMap))
-		maxCount := 0
-		for uuid, vbs := range vbsMap {
-			maxCount = max(maxCount, len(vbs))
-			newNode = append(newNode, uuid)
+	owned := make([]bool, numVbs)
+	for _, nodeUUID := range nodes {
+		var dropped int
+		vbsMap[nodeUUID], dropped = claimVbs(vbsMap[nodeUUID], owned)
+		duplicateVbs += dropped
+	}
+	pool, dropped := claimVbs(pool, owned)
+	duplicateVbs += dropped
+	for vb := range numVbs {
+		if !owned[vb] {
+			pool = append(pool, vb)
+			missingVbs++
 		}
-
-		// Equalise all the nodes with equal vbs
-		for uuid, vbs := range vbsMap {
-			if len(vbs) < maxCount && len(availableVbs) > 0 {
-				vbsMap[uuid] = append(vbsMap[uuid], availableVbs[0])
-				availableVbs = availableVbs[1:]
-			}
+	}
+	totalVbs := int(numVbs)
+	sort.SliceStable(nodes, func(i, j int) bool {
+		_, iOwned := ownedBefore[nodes[i]]
+		_, jOwned := ownedBefore[nodes[j]]
+		if iOwned != jOwned {
+			return iOwned
 		}
-
-		index := 0
-		for _, vb := range availableVbs {
-			vbsMap[newNode[index]] = append(vbsMap[newNode[index]], vb)
-			index = (index + 1) % len(newNode)
+		return len(vbsMap[nodes[i]]) > len(vbsMap[nodes[j]])
+	})
+	lowTarget, highTargets := totalVbs/len(nodes), totalVbs%len(nodes)
+	targets := make(map[string]int, len(nodes))
+	for index, nodeUUID := range nodes {
+		targets[nodeUUID] = lowTarget
+		if index < highTargets {
+			targets[nodeUUID]++
 		}
-	} else if addedNodeIndex < len(addedNodes) {
-		remainingAddedNodes := addedNodes[addedNodeIndex:]
+	}
 
-		eachNodeVbs := int(numVbs) / numNodes
-		equaliser := max((int(numVbs)%numNodes)-len(vbsMap), 0)
-		numVbsRequired := eachNodeVbs*len(remainingAddedNodes) + equaliser
-		removeVbsFromEachNode := numVbsRequired / len(vbsMap)
-		extraVbsRemoval := numVbsRequired % len(vbsMap)
-
-		newNode := make([]string, 0, len(vbsMap))
-		maxCount := 0
-		for uuid, vbs := range vbsMap {
-			maxCount = max(maxCount, len(vbs))
-			newNode = append(newNode, uuid)
+	for _, nodeUUID := range nodes {
+		vbs, target := vbsMap[nodeUUID], targets[nodeUUID]
+		if len(vbs) > target {
+			pool = append(pool, vbs[target:]...)
+			vbsMap[nodeUUID] = vbs[:target:target]
 		}
+	}
 
-		// Equalise vbs
-		availableVbs := make([]uint16, 0, numVbsRequired)
-		for index := 0; len(availableVbs) < numVbsRequired; index = (index + 1) % len(newNode) {
-			uuid := newNode[index]
-			vbs := vbsMap[uuid]
-			if extraVbsRemoval > 0 && len(vbs) == maxCount {
-				vb := vbs[len(vbs)-1]
-				availableVbs = append(availableVbs, vb)
-				vbs = vbs[:len(vbs)-1]
-				extraVbsRemoval--
-			}
-
-			availableVbs = append(availableVbs, vbs[len(vbs)-removeVbsFromEachNode:]...)
-			vbsMap[uuid] = vbs[:len(vbs)-removeVbsFromEachNode]
-		}
-
-		index := 0
-		for _, vb := range availableVbs {
-			vbsMap[remainingAddedNodes[index]] = append(vbsMap[remainingAddedNodes[index]], vb)
-			index = (index + 1) % len(remainingAddedNodes)
+	slices.Sort(pool)
+	for _, nodeUUID := range nodes {
+		vbs, target := vbsMap[nodeUUID], targets[nodeUUID]
+		if need := target - len(vbs); need > 0 {
+			vbsMap[nodeUUID] = append(slices.Clip(vbs), pool[:need]...)
+			pool = pool[need:]
 		}
 	}
 
 	balanceBetweenNodes(numVbs, vbsMap)
+	return missingVbs, duplicateVbs
+}
+
+func claimVbs(vbs []uint16, owned []bool) ([]uint16, int) {
+	var kept []uint16
+	for index, vb := range vbs {
+		if int(vb) < len(owned) && !owned[vb] {
+			owned[vb] = true
+			if kept != nil {
+				kept = append(kept, vb)
+			}
+			continue
+		}
+		if kept == nil {
+			kept = make([]uint16, index, len(vbs))
+			copy(kept, vbs[:index])
+		}
+	}
+	if kept == nil {
+		return vbs, 0
+	}
+	return kept, len(vbs) - len(kept)
 }
 
 func balanceBetweenNodes(numVbs uint16, vbsMap map[string][]uint16) {
@@ -562,10 +598,19 @@ func balanceBetweenNodes(numVbs uint16, vbsMap map[string][]uint16) {
 		return
 	}
 
+	totalVbs := 0
+	for _, vbs := range vbsMap {
+		totalVbs += len(vbs)
+	}
+	lowTarget := totalVbs / len(vbsMap)
+	highTarget := lowTarget
+	if totalVbs%len(vbsMap) != 0 {
+		highTarget++
+	}
+
 	for {
 		var nodeWithMaxVbs, nodeWithMinVbs string
-		maxCount := -1
-		minCount := int(numVbs) + 1
+		maxCount, minCount := -1, -1
 
 		for uuid, vbs := range vbsMap {
 			count := len(vbs)
@@ -573,7 +618,7 @@ func balanceBetweenNodes(numVbs uint16, vbsMap map[string][]uint16) {
 				maxCount = count
 				nodeWithMaxVbs = uuid
 			}
-			if count < minCount {
+			if minCount == -1 || count < minCount {
 				minCount = count
 				nodeWithMinVbs = uuid
 			}
@@ -583,11 +628,17 @@ func balanceBetweenNodes(numVbs uint16, vbsMap map[string][]uint16) {
 			break
 		}
 
-		moveCount := (maxCount - minCount) / 2
+		moveCount := maxCount - highTarget
+		if lowTarget-minCount < moveCount {
+			moveCount = lowTarget - minCount
+		}
+		if moveCount < 1 {
+			moveCount = 1
+		}
+
 		maxVbs := vbsMap[nodeWithMaxVbs]
 		splitIdx := len(maxVbs) - moveCount
-
-		vbsMap[nodeWithMinVbs] = append(vbsMap[nodeWithMinVbs], maxVbs[splitIdx:]...)
-		vbsMap[nodeWithMaxVbs] = maxVbs[:splitIdx]
+		vbsMap[nodeWithMinVbs] = append(slices.Clip(vbsMap[nodeWithMinVbs]), maxVbs[splitIdx:]...)
+		vbsMap[nodeWithMaxVbs] = maxVbs[:splitIdx:splitIdx]
 	}
 }
