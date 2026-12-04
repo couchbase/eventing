@@ -77,10 +77,27 @@ func authCreds(req *http.Request) (cbauth.Creds, error) {
 		if err.Error() == "no web credentials found in request" {
 			return nil, ErrAuthentication
 		}
+		// cbauth also returns a generic error when the Authorization header
+		// can't be parsed as Basic credentials (e.g. "Basic " with an empty
+		// or non-base64 payload). That is bad client input, not a server error.
+		if isMalformedAuthHeader(req.Header) {
+			return nil, ErrAuthentication
+		}
 		return nil, err
 	}
 
 	return cred, nil
+}
+
+// isMalformedAuthHeader reports whether the request carries a non-Bearer
+// Authorization header that cannot be parsed as Basic credentials.
+func isMalformedAuthHeader(hdr http.Header) bool {
+	auth := hdr.Get("Authorization")
+	if auth == "" || strings.HasPrefix(auth, "Bearer ") {
+		return false
+	}
+	_, _, err := cbauth.ExtractCredsGeneric(hdr)
+	return err != nil
 }
 
 // Returns some or all permissions that are required for performing an action may be missing
