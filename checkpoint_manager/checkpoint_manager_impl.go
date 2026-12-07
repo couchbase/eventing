@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,8 @@ const (
 var (
 	errKeyspaceNotFound = errors.New("keyspace not found")
 	errOwnerNotGivenUp  = errors.New("some other node owns this")
+	errOwnerUnreachable = errors.New("unable to contact owner node")
+	errOwnerNoResponse  = errors.New("node is alive but no response received for getOwnership call")
 )
 
 var (
@@ -111,15 +114,37 @@ func (vbi *vbBlobInternal) unsetVbBlob() *VbBlob {
 }
 
 func (vbi *vbBlobInternal) close() (*VbBlob, error) {
+	logPrefix := fmt.Sprintf("vbBlobInternal::close[%s:%d]", vbi.checkpointConfig.AppLocation, vbi.vb)
+	collection := vbi.collectionHandler.GetCollectionHandle()
+	cas := noCas
+	current := &VbBlob{}
+	result, err := get(collection, vbi.observer, vbi.checkpointConfig.Keyspace, vbi.key, current)
+	switch {
+	case errors.Is(err, ErrDocumentNotFound):
+		return vbi.unsetVbBlob(), nil
+
+	case err != nil:
+		logging.Warnf("%s Unable to read checkpoint before releasing ownership, releasing without cas. err: %v", logPrefix, err)
+
+	case current.NodeUUID != vbi.checkpointConfig.OwnerNodeUUID:
+		if current.NodeUUID != "" {
+			logging.Infof("%s vb %d already owned by node uuid: %q. Closing without releasing ownership", logPrefix, vbi.vb, current.NodeUUID)
+		}
+		return vbi.unsetVbBlob(), nil
+
+	default:
+		cas = result.Cas()
+	}
+
 	gocbMutateIn := vbi.collectionHandler.GetGocbMutateIn()
 
 	// Capacity of the slice will be enough to put all so new list won't be created
 	gocbMutateIn = append(gocbMutateIn, gocb.UpsertSpec("node_uuid", "", upsertOptions))
 	gocbMutateIn, _, _ = vbi.getDirtyUpdates(gocbMutateIn)
 
-	err := subdocUpdate(vbi.collectionHandler.GetCollectionHandle(), vbi.observer, vbi.checkpointConfig.Keyspace, vbi.key, noCas, gocbMutateIn)
+	err = subdocUpdate(collection, vbi.observer, vbi.checkpointConfig.Keyspace, vbi.key, cas, gocbMutateIn)
 	if errors.Is(err, ErrDocumentNotFound) {
-		return vbi.unsetVbBlobLocked(), nil
+		return vbi.unsetVbBlob(), nil
 	}
 
 	return nil, err
@@ -236,73 +261,121 @@ func (vbi *vbBlobInternal) getVbBlob() VbBlob {
 	return vbi.vbBlob.Copy()
 }
 
+// checkpointDoc is one stored copy of a vb checkpoint blob.
+type checkpointDoc struct {
+	key   string
+	blob  *VbBlob
+	cas   gocb.Cas
+	found bool
+}
+
+func readCheckpointDoc(collection *gocb.Collection, observer notifier.Observer, keyspace application.Keyspace, key string) (checkpointDoc, error) {
+	doc := checkpointDoc{key: key, blob: &VbBlob{}}
+	result, err := get(collection, observer, keyspace, key, doc.blob)
+	if errors.Is(err, ErrDocumentNotFound) {
+		return doc, nil
+	}
+	if err != nil {
+		return doc, err
+	}
+
+	doc.found = true
+	doc.cas = result.Cas()
+	return doc, nil
+}
+
+func readCheckpointDocs(collection *gocb.Collection, observer notifier.Observer, keyspace application.Keyspace,
+	appID uint32, vb uint16, newKey string) (newDoc, oldDoc checkpointDoc, err error) {
+
+	newDoc, err = readCheckpointDoc(collection, observer, keyspace, newKey)
+	if err != nil {
+		return
+	}
+
+	oldDoc, err = readCheckpointDoc(collection, observer, keyspace, fmt.Sprintf(mismtachedCheckpointTemplate, appID, vb))
+	return
+}
+
+func pickAuthoritativeDoc(newDoc, oldDoc checkpointDoc) *checkpointDoc {
+	switch {
+	case newDoc.found && oldDoc.found:
+		if uint64(oldDoc.cas) > uint64(newDoc.cas) {
+			return &oldDoc
+		}
+		return &newDoc
+	case newDoc.found:
+		return &newDoc
+	case oldDoc.found:
+		return &oldDoc
+	}
+	return nil
+}
+
 // sync from server only if this is the owner otherwise ignore
 // and make the owner
 func (vbi *vbBlobInternal) syncFromServerAndOwnTheKey(forced bool) (string, error) {
-	vbBlob := &VbBlob{}
-	oldKey := ""
-	_, err := get(vbi.collectionHandler.GetCollectionHandle(), vbi.observer, vbi.checkpointConfig.Keyspace, vbi.key, vbBlob)
-	if errors.Is(err, ErrDocumentNotFound) {
-		oldKey = fmt.Sprintf(mismtachedCheckpointTemplate, vbi.checkpointConfig.AppID, vbi.vb)
-		_, err = get(vbi.collectionHandler.GetCollectionHandle(), vbi.observer, vbi.checkpointConfig.Keyspace, oldKey, vbBlob)
-		if errors.Is(err, ErrDocumentNotFound) {
-			vbi.vbBlob = &VbBlob{
-				NodeUUID: vbi.checkpointConfig.OwnerNodeUUID,
-			}
+	logPrefix := fmt.Sprintf("vbBlobInternal::syncFromServerAndOwnTheKey[%s:%d]", vbi.checkpointConfig.AppLocation, vbi.vb)
 
-			// Eventing 8.0.0 uses a different checkpoint key format (MB-69494).
-			// Detect the 8.0.0 format and update it accordingly.
-			err = vbi.createCheckpointBlob()
-			if err != nil {
-				vbi.vbBlob = nil
-				return "", fmt.Errorf("error in creating checkpoint: %v", err)
-			}
+	ownerUUID := vbi.checkpointConfig.OwnerNodeUUID
+	collection := vbi.collectionHandler.GetCollectionHandle()
+	keyspace := vbi.checkpointConfig.Keyspace
 
-			return vbi.checkpointConfig.OwnerNodeUUID, nil
+	newDoc, oldDoc, err := readCheckpointDocs(collection, vbi.observer, keyspace, vbi.checkpointConfig.AppID, vbi.vb, vbi.key)
+	if err != nil {
+		return "", fmt.Errorf("error for get op: %w", err)
+	}
+
+	src := pickAuthoritativeDoc(newDoc, oldDoc)
+	if src == nil {
+		vbBlob := &VbBlob{NodeUUID: ownerUUID}
+		if err = insert(collection, vbi.observer, keyspace, vbi.key, vbBlob); err != nil {
+			return "", fmt.Errorf("error in creating checkpoint: %w", err)
 		}
+
+		vbi.vbBlob = vbBlob
+		vbi.ownedTime = time.Now()
+		return ownerUUID, nil
+	}
+
+	if !forced && (src.blob.NodeUUID != "") && (src.blob.NodeUUID != ownerUUID) {
+		return src.blob.NodeUUID, errOwnerNotGivenUp
+	}
+
+	if newDoc.found && oldDoc.found {
+		logging.Infof("%s both checkpoint formats present, using %s (cas %d) over %s (cas %d), previous owner: %q",
+			logPrefix, src.key, src.cas, otherDoc(src, newDoc, oldDoc).key, otherDoc(src, newDoc, oldDoc).cas, src.blob.NodeUUID)
+	}
+	vbBlob := src.blob
+	vbBlob.NodeUUID = ownerUUID
+	if newDoc.found {
+		err = replace(collection, vbi.observer, keyspace, vbi.key, vbBlob, newDoc.cas)
+	} else {
+		err = insert(collection, vbi.observer, keyspace, vbi.key, vbBlob)
 	}
 
 	if err != nil {
-		return "", fmt.Errorf("error for get op: %v", err)
+		if errors.Is(err, gocb.ErrCasMismatch) || errors.Is(err, gocb.ErrDocumentExists) || errors.Is(err, ErrDocumentNotFound) {
+			return "", fmt.Errorf("checkpoint changed concurrently, will retry: %w", err)
+		}
+		return "", fmt.Errorf("error updating node_uuid: %w", err)
 	}
 
-	if !forced && (vbBlob.NodeUUID != "") && (vbBlob.NodeUUID != vbi.checkpointConfig.OwnerNodeUUID) {
-		return vbBlob.NodeUUID, errOwnerNotGivenUp
+	if oldDoc.found {
+		if err = remove(collection, vbi.observer, keyspace, oldDoc.key); err != nil {
+			logging.Warnf("%s Error deleting mismatched checkpoint key: %s err: %v", logPrefix, oldDoc.key, err)
+		}
 	}
 
 	vbi.vbBlob = vbBlob
-	if vbBlob.NodeUUID == vbi.checkpointConfig.OwnerNodeUUID {
-		// Already in the required format
-		return vbBlob.NodeUUID, nil
-	}
-
-	// If key is empty that means we already have correct key format so just update the node uuid
-	if oldKey == "" {
-		gocbMutateIn := vbi.collectionHandler.GetGocbMutateIn()
-		gocbMutateIn = append(gocbMutateIn, gocb.UpsertSpec("node_uuid", vbi.checkpointConfig.OwnerNodeUUID, upsertOptions))
-		err = subdocUpdate(vbi.collectionHandler.GetCollectionHandle(), vbi.observer, vbi.checkpointConfig.Keyspace, vbi.key, noCas, gocbMutateIn)
-		if err != nil {
-			vbi.vbBlob = nil
-			return "", fmt.Errorf("error updating node_uuid: %v", err)
-		}
-	} else {
-		// Migrate it to new one and delete old key
-		vbBlob.NodeUUID = vbi.checkpointConfig.OwnerNodeUUID
-		err = insert(vbi.collectionHandler.GetCollectionHandle(), vbi.observer, vbi.checkpointConfig.Keyspace, vbi.key, vbBlob)
-		if err != nil {
-			return "", fmt.Errorf("error updating node_uuid: %v", err)
-		}
-
-		// Delete the 8.0.0 key format. No need to ensure successful deletion.
-		// If deletion fails, the only impact is an orphaned key.
-		err = remove(vbi.collectionHandler.GetCollectionHandle(), vbi.observer, vbi.checkpointConfig.Keyspace, oldKey)
-		if err != nil {
-			logging.Warnf("vbBlobInternal::syncFromServerAndOwnTheKey[%s] Error deleting mismatched checkpoint key: %s err: %v", vbi.checkpointConfig.AppLocation, oldKey, err)
-		}
-	}
-
 	vbi.ownedTime = time.Now()
-	return vbi.checkpointConfig.OwnerNodeUUID, nil
+	return ownerUUID, nil
+}
+
+func otherDoc(src *checkpointDoc, newDoc, oldDoc checkpointDoc) checkpointDoc {
+	if src.key == newDoc.key {
+		return oldDoc
+	}
+	return newDoc
 }
 
 func (vbi *vbBlobInternal) createCheckpointBlob() error {
@@ -349,9 +422,28 @@ type checkpointManager struct {
 	vbsToOwn    map[uint16]struct{}
 	vbsToClose  map[uint16]*vbBlobInternal
 
-	gocbMutateIn []gocb.MutateInSpec
+	gocbMutateIn    []gocb.MutateInSpec
+	unresolvedOwner map[uint16]ownerWait
 
 	close func()
+}
+
+type ownerWait struct {
+	owner string
+	since time.Time
+}
+
+func (cm *checkpointManager) forceClaimGrace() time.Duration {
+	return 3*time.Duration(cm.checkpointConfig.ExecutionTimeout)*time.Second + failoverCheck + updateInterval
+}
+
+func unresolvedTooLong(waits map[uint16]ownerWait, vb uint16, owner string, now time.Time, grace time.Duration) bool {
+	w, ok := waits[vb]
+	if !ok || w.owner != owner {
+		waits[vb] = ownerWait{owner: owner, since: now}
+		return false
+	}
+	return now.Sub(w.since) >= grace
 }
 
 func NewCheckpointManager(cc CheckpointConfig, cluster *gocb.Cluster, clusterConfig *common.ClusterSettings,
@@ -384,7 +476,8 @@ func NewCheckpointManagerForKeyspaceWithContext(ctx context.Context, cc Checkpoi
 
 		notifier: common.NewSignal(),
 
-		gocbMutateIn: make([]gocb.MutateInSpec, 0, 6),
+		gocbMutateIn:    make([]gocb.MutateInSpec, 0, 6),
+		unresolvedOwner: make(map[uint16]ownerWait),
 	}
 
 	// Store true and lazily detect if keyspace exists or not
@@ -476,8 +569,18 @@ func (cm *checkpointManager) WaitTillAllGiveUp(numVbs uint16) {
 	failoverCheckTicker := time.NewTicker(failoverCheck)
 	defer failoverCheckTicker.Stop()
 
+	// Don't wait forever for owners to give up
+	grace := cm.forceClaimGrace()
+	maxWait := time.NewTimer(grace)
+	defer maxWait.Stop()
+
 	for len(checkVbs) > 0 {
 		select {
+		case <-maxWait.C:
+			logging.Warnf("%s Ownership not given up within %v for vbs: %s. Not waiting for them anymore",
+				logPrefix, grace, utils.Condense(slices.Collect(maps.Keys(checkVbs))))
+			return
+
 		case <-t.C:
 			for vb := range checkVbs {
 				owner, err := cm.vbCurrentOwner(vb)
@@ -730,6 +833,7 @@ func (cm *checkpointManager) checkpointRoutine(ctx context.Context) {
 		periodicUpdateTicker.Stop()
 		failoverCheckTicker.Stop()
 	}()
+	grace := cm.forceClaimGrace()
 
 	for {
 		select {
@@ -745,6 +849,18 @@ func (cm *checkpointManager) checkpointRoutine(ctx context.Context) {
 
 		case <-failoverCheckTicker.C:
 			nodesToVbs := cm.ownershipTakeover()
+			waiting := make(map[uint16]struct{})
+			for _, vbs := range nodesToVbs {
+				for _, vb := range vbs {
+					waiting[vb] = struct{}{}
+				}
+			}
+			for vb := range cm.unresolvedOwner {
+				if _, ok := waiting[vb]; !ok {
+					delete(cm.unresolvedOwner, vb)
+				}
+			}
+
 			if len(nodesToVbs) == 0 {
 				continue
 			}
@@ -754,37 +870,59 @@ func (cm *checkpointManager) checkpointRoutine(ctx context.Context) {
 				vb     uint16
 				vbBlob *VbBlob
 			}
+
+			forceClaim := func(vb uint16) {
+				cm.RLock()
+				_, ok := cm.vbsToOwn[vb]
+				cm.RUnlock()
+				if !ok {
+					return
+				}
+
+				vbBlob, _, err := cm.getOwnership(vb, true)
+				if err != nil {
+					return
+				}
+
+				delete(cm.unresolvedOwner, vb)
+				vbsStatus = append(vbsStatus, struct {
+					vb     uint16
+					vbBlob *VbBlob
+				}{
+					vb:     vb,
+					vbBlob: vbBlob,
+				})
+			}
+
+			now := time.Now()
 			for uuid, vbs := range nodesToVbs {
 				rebalanceProgress, err := cm.getOwnershipVbs(uuid)
 				if errors.Is(err, common.ErrNodeNotAvailable) {
 					logging.Infof("%s Node uuid %s not active. Forcefully taking over all vbs from this node", logPrefix, uuid)
-					// check and forcefully takeover the vb
-
 					for _, vb := range vbs {
-						cm.RLock()
-						if _, ok := cm.vbsToOwn[vb]; !ok {
-							cm.RUnlock()
-							continue
-						}
-						cm.RUnlock()
-
-						vbBlob, _, err := cm.getOwnership(vb, true)
-						if err == nil {
-							vbsStatus = append(vbsStatus, struct {
-								vb     uint16
-								vbBlob *VbBlob
-							}{
-								vb:     vb,
-								vbBlob: vbBlob,
-							})
-
-						}
+						forceClaim(vb)
 					}
 					continue
 				}
 
 				if err != nil {
 					logging.Errorf("%s Error getting progress details from node uuid: %s err: %v", logPrefix, uuid, err)
+					for _, vb := range vbs {
+						if !isOwnerUnresolved(err) {
+							// Owner answered
+							delete(cm.unresolvedOwner, vb)
+							continue
+						}
+
+						// put them on a counter and after no response till grace period forcefully acquire it
+						if !unresolvedTooLong(cm.unresolvedOwner, vb, uuid, now, grace) {
+							continue
+						}
+
+						logging.Warnf("%s Owner node uuid: %s unresolved for vb: %d for more than %v. Forcefully taking control now",
+							logPrefix, uuid, vb, grace)
+						forceClaim(vb)
+					}
 					continue
 				}
 
@@ -797,26 +935,14 @@ func (cm *checkpointManager) checkpointRoutine(ctx context.Context) {
 						}
 					}
 
-					if !found {
-						logging.Infof("%s Node uuid: %s already own given up vb: %d. Forcefully taking control now", logPrefix, uuid, waitingVb)
-						cm.RLock()
-						if _, ok := cm.vbsToOwn[waitingVb]; !ok {
-							cm.RUnlock()
-							continue
-						}
-						cm.RUnlock()
-
-						vbBlob, _, err := cm.getOwnership(waitingVb, true)
-						if err == nil {
-							vbsStatus = append(vbsStatus, struct {
-								vb     uint16
-								vbBlob *VbBlob
-							}{
-								vb:     waitingVb,
-								vbBlob: vbBlob,
-							})
-						}
+					if found {
+						// restart the timer since owner still holds this
+						delete(cm.unresolvedOwner, waitingVb)
+						continue
 					}
+
+					logging.Infof("%s Node uuid: %s already own given up vb: %d. Forcefully taking control now", logPrefix, uuid, waitingVb)
+					forceClaim(waitingVb)
 				}
 			}
 
@@ -843,12 +969,15 @@ func (cm *checkpointManager) getOwnershipVbs(uuid string) (*common.AppRebalanceP
 		Timeout: common.HttpCallWaitTime,
 	}
 
-	responseBytes, _, err := cm.broadcaster.RequestFor(uuid, "/getOwnedVbsForApp", req)
+	responseBytes, res, err := cm.broadcaster.RequestFor(uuid, "/getOwnedVbsForApp", req)
 	if errors.Is(err, common.ErrNodeNotAvailable) {
 		return nil, err
 	}
 
 	if err != nil {
+		if res == nil || res.StatusCode == 0 {
+			return nil, fmt.Errorf("%w: %v", errOwnerUnreachable, err)
+		}
 		return nil, fmt.Errorf("error for getOwnership call: %v", err)
 	}
 
@@ -856,8 +985,7 @@ func (cm *checkpointManager) getOwnershipVbs(uuid string) (*common.AppRebalanceP
 		// Check if node is healthy or not
 		err := cm.healthCheck(uuid)
 		if err == nil {
-			// node still alive but call is not made due to sync issue. Return some error so that caller can retry and get the progress details
-			err = fmt.Errorf("node is alive but no response received for getOwnership call")
+			err = errOwnerNoResponse
 		}
 		return nil, err
 	}
@@ -865,6 +993,10 @@ func (cm *checkpointManager) getOwnershipVbs(uuid string) (*common.AppRebalanceP
 	rebalanceProgress := &common.AppRebalanceProgress{}
 	_ = json.Unmarshal(responseBytes[0], &rebalanceProgress)
 	return rebalanceProgress, nil
+}
+
+func isOwnerUnresolved(err error) bool {
+	return errors.Is(err, errOwnerUnreachable) || errors.Is(err, errOwnerNoResponse)
 }
 
 func (cm *checkpointManager) healthCheck(uuid string) error {
@@ -924,14 +1056,9 @@ func (cm *checkpointManager) vbCurrentOwner(vb uint16) (string, error) {
 		return "", nil
 	}
 
-	key := cm.getKey(vb)
-	vbBlob := &VbBlob{}
-	_, err := get(cm.getCollectionHandle(), cm.observer, cm.checkpointConfig.Keyspace, key, vbBlob)
+	newDoc, oldDoc, err := readCheckpointDocs(cm.getCollectionHandle(), cm.observer, cm.checkpointConfig.Keyspace,
+		cm.checkpointConfig.AppID, vb, cm.getKey(vb))
 	if err != nil {
-		if errors.Is(err, ErrDocumentNotFound) {
-			return "", nil
-		}
-
 		if errors.Is(err, errKeyspaceNotFound) {
 			cm.keyspaceExists.Store(false)
 			return "", nil
@@ -940,7 +1067,11 @@ func (cm *checkpointManager) vbCurrentOwner(vb uint16) (string, error) {
 		return "", err
 	}
 
-	return vbBlob.NodeUUID, nil
+	src := pickAuthoritativeDoc(newDoc, oldDoc)
+	if src == nil {
+		return "", nil
+	}
+	return src.blob.NodeUUID, nil
 }
 
 func (cm *checkpointManager) getCollectionHandle() *gocb.Collection {

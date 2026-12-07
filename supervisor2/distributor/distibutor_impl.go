@@ -1,6 +1,7 @@
 package distributor
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -16,6 +17,8 @@ const (
 	eventingVbucketTopologyPath              = common.EventingTopologyPath + string(VbucketTopologyID)
 	eventingFunctionScopeTopolgyPath         = common.EventingTopologyPath + string(FunctionScopeTopologyID)
 	eventingFunctionScopeTopolgyPathTemplate = eventingFunctionScopeTopolgyPath + "/%s"
+
+	startFailoverTokenValue = "startFailover"
 )
 
 func getRebalancePath(version rebalanceVersion, namespace *application.KeyspaceInfo) string {
@@ -49,7 +52,7 @@ type distributor struct {
 func NewDistributor(uuid string, broadcaster common.Broadcaster, helper distributionHelper, observer notifier.Observer) *distributor {
 	d := &distributor{
 		helper:                   helper,
-		vbdistributor:            NewVbMapDistributor(uuid, broadcaster, observer),
+		vbdistributor:            NewVbMapDistributor(uuid, broadcaster, observer, helper),
 		functionScopeDistributor: NewFunctionScopeDistributor(uuid, helper),
 	}
 	d.leaderNode.Store("")
@@ -57,7 +60,7 @@ func NewDistributor(uuid string, broadcaster common.Broadcaster, helper distribu
 }
 
 func (d *distributor) Initialise() {
-	d.vbdistributor.initialise("")
+	d.vbdistributor.initialise("", d.helper.UseOldDistribution())
 }
 
 func (d *distributor) AddDistribution(path string, payload []byte) (changeId string, rebalanceType rebalanceVersion, keepNodes []string, requiredRebalanceIDs []*application.KeyspaceInfo) {
@@ -73,8 +76,13 @@ func (d *distributor) AddDistribution(path string, payload []byte) (changeId str
 	return changeId, rebalanceType, keepNodes, requiredRebalanceIDs
 }
 
-func (d *distributor) ReDistribute(changeID string, newUUID []string) error {
+func (d *distributor) ReDistribute(changeID string, newUUID []string, failover bool) error {
 	logPrefix := "distributor::ReDistribute"
+
+	if d.helper.UseOldDistribution() {
+		return d.reDistributeOldStyle(changeID, newUUID, failover)
+	}
+
 	storageBytes := d.vbdistributor.reDistribute(changeID, newUUID)
 	// write it to metakv
 	vbPath := getRebalancePath(VbucketTopologyID, nil)
@@ -101,6 +109,45 @@ func (d *distributor) ReDistribute(changeID string, newUUID []string) error {
 			logging.Errorf("%s error deleting path: %s, err: %v", logPrefix, funcScopePath, err)
 		}
 	}
+	return nil
+}
+
+func (d *distributor) reDistributeOldStyle(changeID string, keepNodes []string, failover bool) error {
+	logPrefix := "distributor::reDistributeOldStyle"
+	if value, _, err := metakv.Get(eventingVbucketTopologyPath); err != nil {
+		logging.Errorf("%s error reading path: %s, err: %v", logPrefix, eventingVbucketTopologyPath, err)
+		return err
+	} else if value != nil {
+		if err = metakv.Delete(eventingVbucketTopologyPath, nil); err != nil {
+			logging.Errorf("%s error deleting path: %s, err: %v", logPrefix, eventingVbucketTopologyPath, err)
+			return err
+		}
+	}
+
+	keepNodesData, err := json.Marshal(keepNodes)
+	if err != nil {
+		logging.Errorf("%s error marshalling keep nodes: %v err: %v", logPrefix, keepNodes, err)
+		return err
+	}
+
+	if err = metakv.Set(common.EventingMetakvConfigKeepNodes, keepNodesData, nil); err != nil {
+		logging.Errorf("%s error storing path: %s, err: %v", logPrefix, common.EventingMetakvConfigKeepNodes, err)
+		return err
+	}
+
+	tokenValue := []byte(changeID)
+	if failover {
+		tokenValue = []byte(startFailoverTokenValue)
+	}
+
+	tokenPath := common.EventingTopologyPath + changeID
+	if err = metakv.Set(tokenPath, tokenValue, nil); err != nil {
+		logging.Errorf("%s error storing path: %s, err: %v", logPrefix, tokenPath, err)
+		return err
+	}
+
+	logging.Infof("%s cluster compat version below 8.0. Distributed vbs the old way for changeId: %s failover: %v keepNodes: %v",
+		logPrefix, changeID, failover, keepNodes)
 	return nil
 }
 
@@ -171,4 +218,8 @@ func (d *distributor) IsFunctionOwnedByThisNode(namespace *application.KeyspaceI
 
 func (d *distributor) LeaderNode() string {
 	return d.vbdistributor.leaderNode()
+}
+
+func (d *distributor) IsOldDistribution() bool {
+	return d.vbdistributor.isOldDistribution()
 }
