@@ -330,18 +330,18 @@ func (pm *processManager) stopProcess(version uint32) {
 		return
 	}
 
-	pm.stopProcessUnconditionally()
+	pm.stopProcessUnconditionally(false)
 }
 
-func (pm *processManager) stopProcessUnconditionally() {
-	if !atomic.CompareAndSwapUint32(&pm.status, spawned, closed) {
+func (pm *processManager) stopProcessUnconditionally(forceful bool) {
+	if !atomic.CompareAndSwapUint32(&pm.status, spawned, closed) && !forceful {
 		return
 	}
 
 	logPrefix := fmt.Sprintf("processManager::stopProcessUnconditionally[%s:%d]", pm.processConfig.ID, pm.version.Load())
 	pm.close()
 	pm.close = dummyClose
-	if pm.cmd != nil {
+	if pm.cmd != nil && pm.cmd.Process != nil {
 		extraAttributes := map[string]interface{}{"Id": fmt.Sprintf("%s-%d", pm.processConfig.ID, pm.version.Load()), "pid": pm.cmd.Process.Pid}
 		common.LogSystemEvent(common.EVENTID_CONSUMER_CRASH, systemeventlog.SEInfo, extraAttributes)
 		killProcess(pm.cmd.Process.Pid)
@@ -381,7 +381,7 @@ func (pm *processManager) startWithContext(ctx context.Context) (err error) {
 
 	defer func() {
 		if err != nil {
-			pm.stopProcessUnconditionally()
+			pm.stopProcessUnconditionally(true)
 		}
 	}()
 
@@ -389,12 +389,6 @@ func (pm *processManager) startWithContext(ctx context.Context) (err error) {
 	if err != nil {
 		return
 	}
-
-	defer func() {
-		if err != nil {
-			pm.stopProcessUnconditionally()
-		}
-	}()
 
 	err = pm.com.Wait()
 	if err != nil {
