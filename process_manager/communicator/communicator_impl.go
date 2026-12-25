@@ -123,7 +123,8 @@ func (c *communicator) Start() error {
 	}
 	c.listener = listener
 	c.feedbackListner = feedbackListner
-
+	c.acceptCh = make(chan []interface{}, 1)
+	c.feedbackAcceptCh = make(chan []interface{}, 1)
 	go waitForConnAccept(c.listener, c.acceptCh)
 	go waitForConnAccept(c.feedbackListner, c.feedbackAcceptCh)
 
